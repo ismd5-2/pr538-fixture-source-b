@@ -1,0 +1,248 @@
+name: PR538 Lab fixture connection
+run-name: PR538 Lab fixture connection ${{ inputs.operation }}
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Signed Lab operation ID
+        required: true
+        type: string
+      manifest:
+        description: Lab manifest as base64url JSON
+        required: true
+        type: string
+      signature:
+        description: Lab Ed25519 detached signature as base64url
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  lab-fixture-connection:
+    name: PR538 isolated fixture connection check
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (github.repository_id == '1482378206' || github.repository_id == '1482220413') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify signed Lab fixture contract
+        shell: bash
+        env:
+          LAB_OPERATION: ${{ inputs.operation }}
+          LAB_MANIFEST: ${{ inputs.manifest }}
+          LAB_SIGNATURE: ${{ inputs.signature }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PR538_LAB'
+          import base64
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          SCHEMA = "pr538-fixture-lab/v1"
+          REF = "refs/heads/main"
+          C = (1482378206, "ismd5-2/pr538-fixture-source-c")
+          B = (1482220413, "ismd5-2/pr538-fixture-source-b")
+          OWNER_ID = 362780920
+          CHECKPOINT_C = "2949d978aa642c11fb29657085cb3dcc4e6a792f"
+          CHECKPOINT_B = "da83c0e142d1261ddd76de9cdbe8d5798a0e3e2c"
+          PHASE = "connection"
+          WORKFLOW = ".github/workflows/production-connection-check.yml"
+          PUBLIC_KEY = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAB+xAJNrG4b0uf6VpxsrGntq2N3U63dv0FLdUIg1Au9Q=\n-----END PUBLIC KEY-----\n'
+          ROUTES = {
+              "bootstrap": (C, C),
+              "switch": (C, B),
+              "restore": (B, C),
+          }
+
+
+          class CheckFailed(Exception):
+              pass
+
+
+          def need(condition, reason):
+              if not condition:
+                  raise CheckFailed(reason)
+
+
+          def hex_string(value, length):
+              return isinstance(value, str) and re.fullmatch(f"[a-f0-9]{{{length}}}", value) is not None
+
+
+          def decode_url(value, limit):
+              need(isinstance(value, str) and 0 < len(value) <= limit
+                   and re.fullmatch(r"[A-Za-z0-9_-]+", value), "input_encoding")
+              try:
+                  return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+              except ValueError as error:
+                  raise CheckFailed("input_encoding") from error
+
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  need(key not in result, "duplicate_manifest_field")
+                  result[key] = value
+              return result
+
+
+          def signed_request(env):
+              message = decode_url(env.get("LAB_MANIFEST"), 4096)
+              signature = decode_url(env.get("LAB_SIGNATURE"), 128)
+              need(len(signature) == 64, "invalid_signature")
+              with tempfile.TemporaryDirectory(prefix="pr538-lab-signature-") as folder:
+                  root = Path(folder)
+                  (root / "signer.pub").write_text(PUBLIC_KEY, encoding="ascii")
+                  (root / "manifest").write_bytes(message)
+                  (root / "manifest.sig").write_bytes(signature)
+                  checked = subprocess.run(
+                      ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(root / "signer.pub"),
+                       "-in", str(root / "manifest"), "-sigfile", str(root / "manifest.sig")],
+                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                  )
+                  need(checked.returncode == 0, "invalid_signature")
+              try:
+                  value = json.loads(message, object_pairs_hook=unique_object)
+              except (UnicodeError, ValueError, RecursionError) as error:
+                  raise CheckFailed("manifest_json") from error
+              need(isinstance(value, dict) and set(value) == {
+                  "schema", "phase", "intent", "operation", "actor_id", "issued_at", "expires_at",
+                  "source", "target", "workflow_sha256"
+              }, "manifest_fields")
+              return value
+
+
+          def binding(data, identity):
+              return isinstance(data, dict) and set(data) == {"repository_id", "repository", "sha", "ref"} and (
+                  type(data["repository_id"]) is int
+                  and (data["repository_id"], data["repository"]) == identity
+                  and hex_string(data["sha"], 40)
+                  and data["ref"] == REF
+              )
+
+
+          def validate_dispatch(data, env, now):
+              need(data["schema"] == SCHEMA and data["phase"] == PHASE, "wrong_lab_contract")
+              intent = data["intent"]
+              route = ROUTES.get(intent) if isinstance(intent, str) else None
+              need(route is not None and (PHASE == "connection" or intent != "bootstrap"), "wrong_lab_route")
+              source, target = data["source"], data["target"]
+              need(binding(source, route[0]) and binding(target, route[1]), "wrong_source_or_target")
+              need(intent != "bootstrap" or source == target, "bootstrap_sha_mismatch")
+              need(hex_string(data["operation"], 32) and env.get("LAB_OPERATION") == data["operation"], "wrong_operation")
+              issued, expires = data["issued_at"], data["expires_at"]
+              need(type(issued) is int and type(expires) is int
+                   and issued <= now < expires <= issued + 900, "manifest_expired_or_clock")
+              need(type(data["actor_id"]) is int and data["actor_id"] > 0 and
+                   env.get("GITHUB_ACTOR_ID") == str(data["actor_id"]), "wrong_dispatch_actor")
+              need(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("GITHUB_REF") == REF
+                   and env.get("GITHUB_REF_PROTECTED") == "true" and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                   and env.get("GITHUB_SERVER_URL") == "https://github.com", "wrong_runner_or_ref")
+              need(env.get("GITHUB_RUN_ATTEMPT") == "1"
+                   and bool(re.fullmatch(r"[1-9][0-9]{0,17}", env.get("GITHUB_RUN_ID", ""))), "wrong_run_attempt")
+              need((env.get("GITHUB_REPOSITORY_ID"), env.get("GITHUB_REPOSITORY"), env.get("GITHUB_REPOSITORY_OWNER_ID"))
+                   == (str(target["repository_id"]), target["repository"], str(OWNER_ID)), "wrong_running_repository")
+              need(env.get("GITHUB_SHA") == target["sha"] == env.get("GITHUB_WORKFLOW_SHA"), "wrong_running_sha")
+              need(env.get("GITHUB_WORKFLOW_REF") == f"{target['repository']}/{WORKFLOW}@{REF}", "wrong_workflow_ref")
+              need(hex_string(data["workflow_sha256"], 64), "bad_workflow_digest")
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+
+          def github_read(path):
+              opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
+              query = urllib.request.Request("https://api.github.com" + path, headers={
+                  "Accept": "application/vnd.github+json", "User-Agent": "PR538-Read-Only-Lab-Fixture",
+                  "X-GitHub-Api-Version": "2022-11-28"
+              })
+              try:
+                  with opener.open(query, timeout=8) as response:
+                      raw = response.read(1_000_001)
+                  need(len(raw) <= 1_000_000, "oversized_github_response")
+                  return json.loads(raw)
+              except (OSError, ValueError) as error:
+                  raise CheckFailed("github_read_unavailable") from error
+
+
+          def repo_path(binding):
+              return "/repos/" + binding["repository"]
+
+
+          def verify_live_repository(entry, read):
+              path = repo_path(entry)
+              repo = read(path)
+              need((repo.get("id"), repo.get("full_name"), repo.get("visibility"), repo.get("default_branch"))
+                   == (entry["repository_id"], entry["repository"], "public", "main")
+                   and repo.get("owner", {}).get("id") == OWNER_ID and repo.get("private") is False
+                   and repo.get("fork") is False and repo.get("disabled") is False and repo.get("archived") is False,
+                   "github_repository_identity")
+              branch = read(path + "/branches/main")
+              need(branch.get("name") == "main" and branch.get("protected") is True
+                   and branch.get("commit", {}).get("sha") == entry["sha"], "github_main_moved_or_unprotected")
+
+
+          def verify_ancestor(base, head, entry, read, *, strict=False):
+              if not strict and base == head:
+                  return
+              result = read(repo_path(entry) + f"/compare/{base}...{head}?per_page=1")
+              need(result.get("status") == "ahead" and result.get("base_commit", {}).get("sha") == base
+                   and result.get("merge_base_commit", {}).get("sha") == base and result.get("behind_by") == 0
+                   and type(result.get("ahead_by")) is int and result["ahead_by"] > 0, "unrelated_fixture_history")
+
+
+          def verify_workflow(entry, digest, read):
+              data = read(repo_path(entry) + "/contents/" + WORKFLOW + "?ref=" + entry["sha"])
+              need(data.get("type") == "file" and data.get("path") == WORKFLOW and data.get("encoding") == "base64"
+                   and isinstance(data.get("content"), str), "github_workflow_identity")
+              try:
+                  content = base64.b64decode("".join(data["content"].split()), validate=True)
+              except ValueError as error:
+                  raise CheckFailed("github_workflow_encoding") from error
+              need(hashlib.sha256(content).hexdigest() == digest, "github_workflow_digest")
+
+
+          def verify(env, read=github_read, now=None):
+              data = signed_request(env)
+              validate_dispatch(data, env, int(time.time()) if now is None else now)
+              source, target = data["source"], data["target"]
+              verify_live_repository(target, read)
+              verify_workflow(target, data["workflow_sha256"], read)
+              if source != target:
+                  verify_live_repository(source, read)
+                  c, b = (source, target) if source["repository_id"] == C[0] else (target, source)
+                  verify_ancestor(CHECKPOINT_B, b["sha"], b, read)
+                  verify_ancestor(c["sha"], b["sha"], b, read, strict=True)
+              else:
+                  c = target
+              verify_ancestor(CHECKPOINT_C, c["sha"], c, read)
+              # Read heads again after the content and history checks to reject a concurrent move.
+              verify_live_repository(target, read)
+              if source != target:
+                  verify_live_repository(source, read)
+              return {
+                  "schema": SCHEMA, "scope": "isolated-fixture-only", "result": "fixture-contract-checked",
+                  "phase": PHASE, "intent": data["intent"], "operation": data["operation"],
+                  "source": source, "target": target, "workflow_sha256": data["workflow_sha256"],
+                  "run": env["GITHUB_RUN_ID"], "attempt": 1,
+              }
+
+
+          if __name__ == "__main__":
+              try:
+                  print(json.dumps(verify(os.environ), sort_keys=True))
+              except (CheckFailed, OSError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+                  reason = str(error) if isinstance(error, CheckFailed) else "invalid_input_or_unavailable_runner"
+                  print("PR538 Lab fixture rejected: " + reason)
+                  raise SystemExit(1)
+          PR538_LAB
