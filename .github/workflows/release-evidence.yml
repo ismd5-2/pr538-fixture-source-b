@@ -1,0 +1,86 @@
+# Local review draft for the two PR538 fixture repositories.
+name: PR538 Lab evidence (Lab only)
+run-name: PR538 Lab evidence ${{ inputs.operation_id }}
+
+"on":
+  workflow_dispatch:
+    inputs:
+      repository_id:
+        description: Exact fixture repository ID
+        required: true
+        type: string
+      sha:
+        description: Exact main SHA
+        required: true
+        type: string
+      operation_id:
+        description: Fresh 32-hex Lab operation ID
+        required: true
+        type: string
+      readiness_run:
+        description: Prior Lab readiness run ID
+        required: true
+        type: string
+      readiness_attempt:
+        description: Prior Lab readiness run attempt
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  fixture:
+    name: PR538 Lab evidence fixture check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: PR538 Lab evidence fixture context
+        shell: bash
+        env:
+          EXPECTED_REPOSITORY_ID: ${{ inputs.repository_id }}
+          EXPECTED_SHA: ${{ inputs.sha }}
+          OPERATION_ID: ${{ inputs.operation_id }}
+          FIXTURE_REPOSITORY: ${{ github.repository }}
+          FIXTURE_REPOSITORY_ID: ${{ github.repository_id }}
+          REF: ${{ github.ref }}
+          PROTECTED: ${{ github.ref_protected }}
+          HEAD_SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          READINESS_RUN: ${{ inputs.readiness_run }}
+          READINESS_ATTEMPT: ${{ inputs.readiness_attempt }}
+        run: |
+          set -euo pipefail
+          case "$FIXTURE_REPOSITORY:$FIXTURE_REPOSITORY_ID" in
+            ismd5-2/pr538-fixture-source-b:1482220413|ismd5-2/pr538-fixture-source-c:1482378206) ;;
+            *) exit 1 ;;
+          esac
+          [[ "$EVENT" == workflow_dispatch && "$REF" == refs/heads/main && "$PROTECTED" == true ]]
+          [[ "$WORKFLOW_REF" == "$FIXTURE_REPOSITORY/.github/workflows/release-evidence.yml@$REF" ]]
+          [[ "$EXPECTED_REPOSITORY_ID" == "$FIXTURE_REPOSITORY_ID" ]]
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ && "$EXPECTED_SHA" == "$HEAD_SHA" && "$EXPECTED_SHA" == "$WORKFLOW_SHA" ]]
+          [[ "$OPERATION_ID" =~ ^[a-f0-9]{32}$ && "$OPERATION_ID" != 00000000000000000000000000000000 ]]
+          [[ "$RUN_ID" =~ ^[1-9][0-9]{0,15}$ && "$RUN_ATTEMPT" =~ ^[1-9][0-9]{0,3}$ ]]
+          [[ "$READINESS_RUN" =~ ^[1-9][0-9]{0,15}$ && "$READINESS_ATTEMPT" =~ ^[1-9][0-9]{0,3}$ ]]
+          [[ "$READINESS_RUN" != "$RUN_ID" ]]
+          curl --disable --proto '=https' --fail --silent --show-error --max-time 15 \
+            "https://api.github.com/repos/$FIXTURE_REPOSITORY/actions/runs/$READINESS_RUN/attempts/$READINESS_ATTEMPT" |
+            jq -e --arg repo "$FIXTURE_REPOSITORY" --arg id "$FIXTURE_REPOSITORY_ID" \
+              --arg sha "$HEAD_SHA" --arg title "PR538 Lab readiness $OPERATION_ID" \
+              --arg run "$READINESS_RUN" --arg attempt "$READINESS_ATTEMPT" '
+                (.id|tostring) == $run and (.run_attempt|tostring) == $attempt and
+                .repository.full_name == $repo and (.repository.id|tostring) == $id and
+                .repository.private == false and (.head_repository.id|tostring) == $id and
+                .path == ".github/workflows/full-ci.yml" and .event == "workflow_dispatch" and
+                .head_branch == "main" and .head_sha == $sha and .display_title == $title and
+                .status == "completed" and .conclusion == "success" and
+                ((.updated_at|fromdateiso8601) as $finished | ($finished <= now + 60) and ($finished >= now - 3600))
+              ' >/dev/null
+          jq -cn --arg repository "$FIXTURE_REPOSITORY" --arg id "$FIXTURE_REPOSITORY_ID" \
+            --arg ref "$REF" --arg sha "$HEAD_SHA" --arg operation "$OPERATION_ID" \
+            --arg run "$RUN_ID" --arg attempt "$RUN_ATTEMPT" \
+            '{schema:"pr538.fixture.lab.v1", phase:"evidence", repository:$repository,
+              repository_id:$id, ref:$ref, sha:$sha, operation_id:$operation, run_id:$run, attempt:$attempt}'
